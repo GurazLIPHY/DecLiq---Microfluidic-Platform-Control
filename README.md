@@ -7,14 +7,6 @@ Plateforme d'automatisation fluidique pour l'étude de la décontamination par m
 - Vannes : 8x AV201 (3-voies) + 1x AV801 (sélecteur 8-ports) sur manifolds 4VM02
 - Pousse-seringues : 2x KD Scientific Legato 110
 
-## Installation
-```bash
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-python frontend_gui.py
-
-
 ## Téléchargement (Windows)
 
 **[Télécharger la dernière version de DecLiq](https://github.com/gurazliphy/decliq---microfluidic-platform-control/releases/latest)**
@@ -23,3 +15,12 @@ python frontend_gui.py
 2. Faites clic droit → **Extraire tout** sur votre PC (ne lancez pas le `.exe` directement depuis l'intérieur du `.zip`).
 3. Ouvrez le dossier extrait et lancez `DecLiq.exe`.
    *(Si Windows affiche un écran bleu « Windows a protégé votre ordinateur », cliquez sur **Informations complémentaires** puis **Exécuter quand même** : c'est normal pour un exécutable interne non signé.)*
+
+## Installation
+```bash
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+python frontend_gui.py
+
+
