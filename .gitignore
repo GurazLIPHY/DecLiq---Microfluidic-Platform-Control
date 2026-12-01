@@ -24,4 +24,5 @@ Desktop.ini
 
 # Packaging PyInstaller
 build/
+dist/
 *.spec
