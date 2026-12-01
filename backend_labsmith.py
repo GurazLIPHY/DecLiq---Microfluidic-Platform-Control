@@ -1,22 +1,28 @@
 """
 backend_labsmith.py - Pilote matériel LabSmith EIB200 / 4VM02 pour DecLiq (LIPhy).
 Matériel pris en compte (Devis Mengel 4677 / WP1 Fig. 3 ANR DecLiq) :
-- Contrôleur USB/I2C : LS-EIB200 (DLL uProcess_x64)
+- Contrôleur USB/I2C : LS-EIB200 (Module uProcess_x64)
 - 3 manifolds 4-voies : LS-4VM02-OEM (Adresses I2C : 0x05, 0x08, 0x09)
 - 8 vannes 3-voies PCTFE : LS-AV201-T132K (Tubing 1/32", ID 250 µm)
 - 1 sélecteur 8-ports PCTFE : LS-AV801-T132K (Tubing 1/32", ID 250 µm)
 """
+import gc
 import time
 import re
 from typing import Optional, Dict, Tuple
 from PyQt6.QtCore import QObject, pyqtSignal, QMutex, QMutexLocker
+
+# Initialisation préventive pour l'analyse statique Pylance (évite les alertes unbound)
+CEIB = None
+C4VM = None
+UPROCESS_DISPONIBLE = False
 
 # Chargement sécurisé de la bibliothèque dynamique propriétaire LabSmith
 try:
     from uProcess_x64 import CEIB, C4VM
     UPROCESS_DISPONIBLE = True
 except ImportError:
-    UPROCESS_DISPONIBLE = False
+    pass
 
 
 class BackendLabSmith(QObject):
@@ -29,10 +35,20 @@ class BackendLabSmith(QObject):
     etat_vanne_modifie = pyqtSignal(int, int, int)   # (adresse, canal, nouvel_etat)
     etat_selecteur_modifie = pyqtSignal(int, int)    # (adresse, nouveau_port)
 
-    # Topologie I2C du banc microfluidique DecLiq
+    # Topologie I2C et correspondance physique du banc microfluidique DecLiq
     ROLES_BANC = {
-        0x05: {"nom": "Left_Valve", "type": "AV201"},
-        0x08: {"nom": "Rigth_Valve", "type": "AV201"},
+        0x05: {
+            "nom": "Left_Valve",
+            "type": "AV201",
+            "inverser_canaux": True,   # G1<->G4, G2<->G3
+            "inverser_s1_s3": True,    # S1 (1) <-> S3 (3), STOP (2) inchangé
+        },
+        0x08: {
+            "nom": "Rigth_Valve",
+            "type": "AV201",
+            "inverser_canaux": True,   # D1<->D4, D2<->D3
+            "inverser_s1_s3": False,
+        },
         0x09: {"nom": "8ports_Valve", "type": "AV801", "canal_selecteur": 1}
     }
 
@@ -49,7 +65,7 @@ class BackendLabSmith(QObject):
         # Verrouillage thread-safe du bus I2C
         self._mutex_bus = QMutex()
 
-        # Registre mémoire des positions physiques réelles
+        # Registre mémoire des positions logiques (coordonnées IHM / Séquenceur)
         self.derniers_ports_av801: Dict[int, Optional[int]] = {}
         self.dernieres_pos_av201: Dict[Tuple[int, int], Optional[int]] = {}
 
@@ -60,22 +76,69 @@ class BackendLabSmith(QObject):
             return int(match.group()) if match else 3
         return int(port_or_index)
 
+    def _traduire_canal_physique(self, adresse: int, canal: int) -> int:
+        """Convertit un canal logique (IHM/Séquenceur) en canal physique sur le manifold 4VM02."""
+        cfg = self.ROLES_BANC.get(adresse, {})
+        if cfg.get("inverser_canaux", False) and canal in (1, 2, 3, 4):
+            return 5 - canal
+        return canal
+
+    def _traduire_etat_physique(self, adresse: int, etat: int) -> int:
+        """Convertit une position logique (1: S1, 2: STOP, 3: S3) en position physique AV201."""
+        cfg = self.ROLES_BANC.get(adresse, {})
+        if cfg.get("inverser_s1_s3", False) and etat in (1, 2, 3):
+            return 4 - etat
+        return etat
+
+    def _fermer_eib_interne(self) -> bool:
+        """
+        Ferme et détruit proprement l'instance CEIB et les manifolds C4VM associés,
+        même si self.connected est déjà False (cas d'un arrachement USB).
+        """
+        etait_ouvert = self.eib is not None
+        self.manifolds.clear()
+        if self.eib is not None:
+            try:
+                self.eib.CloseConnection()
+            except Exception:
+                pass
+            self.eib = None
+            gc.collect()
+        self.connected = False
+        return etait_ouvert
+
+    def gerer_debranchement_usb(self):
+        """Appelé par le watchdog dès la disparition du port COM : libère immédiatement le handle C++."""
+        with QMutexLocker(self._mutex_bus):
+            port_nom = f"COM{self.com_index}"
+            self._fermer_eib_interne()
+            self.connexion_ok.emit(False)
+            self.log_msg.emit(f"⚠️ Câble débranché : Contrôleur EIB200 ({port_nom}) déconnecté !")
+
     def connecter(self, port_cible: Optional[int | str] = None) -> bool:
-        """Initialise la liaison série USB avec l'interface EIB200."""
+        """Initialise (ou réinitialise proprement) la liaison série USB avec l'interface EIB200."""
         with QMutexLocker(self._mutex_bus):
             if port_cible is not None:
                 self.com_index = self._extraire_index_port(port_cible)
 
+            # Toujours libérer un éventuel handle précédent avant d'en ouvrir un nouveau
+            if self._fermer_eib_interne():
+                time.sleep(0.2)
+
             if not UPROCESS_DISPONIBLE:
                 self.mode_simulation = True
                 self.connected = True
-                self.log_msg.emit("⚠️ DLL 'uProcess_x64' absente : activation du mode SIMULATION banc.")
+                self.log_msg.emit("⚠️ Module 'uProcess_x64' absent : activation du mode SIMULATION banc.")
                 self.connexion_ok.emit(True)
                 self._analyser_materiel_interne()
                 return True
 
             try:
-                self.eib = CEIB()
+                if CEIB is not None:
+                    self.eib = CEIB()
+                else:
+                    raise RuntimeError("Classe CEIB non disponible.")
+
                 res = self.eib.InitConnection(self.com_index)
 
                 if res == 0:
@@ -87,13 +150,15 @@ class BackendLabSmith(QObject):
                     self._analyser_materiel_interne()
                     return True
                 else:
-                    self.connected = False
+                    self._fermer_eib_interne()
+                    self.mode_simulation = False
                     self.connexion_ok.emit(False)
-                    self.log_msg.emit(f"❌ Échec liaison EIB200 (Code retour C++ : {res})")
+                    self.log_msg.emit(f"❌ Échec liaison EIB200 sur COM{self.com_index} (Code retour C++ : {res})")
                     return False
 
             except Exception as e:
-                self.connected = False
+                self._fermer_eib_interne()
+                self.mode_simulation = False
                 self.connexion_ok.emit(False)
                 self.log_msg.emit(f"❌ Erreur critique d'accès matériel : {e}")
                 return False
@@ -101,13 +166,8 @@ class BackendLabSmith(QObject):
     def deconnecter(self):
         """Ferme proprement le bus de communication I2C."""
         with QMutexLocker(self._mutex_bus):
-            if self.eib and self.connected and not self.mode_simulation:
-                try:
-                    self.eib.CloseConnection()
-                except Exception:
-                    pass
-            self.connected = False
-            self.manifolds.clear()
+            self._fermer_eib_interne()
+            self.mode_simulation = False
             self.log_msg.emit("🔒 Liaison contrôleur EIB200 clôturée.")
 
     def analyser_materiel(self):
@@ -130,10 +190,11 @@ class BackendLabSmith(QObject):
             elif self.eib and self.connected:
                 try:
                     if self.eib.CmdPing(addr):
-                        m = C4VM(self.eib, addr)
-                        if m:
-                            self.manifolds[addr] = m
-                            detecte = True
+                        if C4VM is not None:
+                            m = C4VM(self.eib, addr)
+                            if m:
+                                self.manifolds[addr] = m
+                                detecte = True
                 except Exception as e:
                     self.log_msg.emit(f"⚠️ Erreur ping I2C à 0x{addr:02X} : {e}")
 
@@ -183,18 +244,23 @@ class BackendLabSmith(QObject):
                 ancienne_pos = self.dernieres_pos_av201.get((adresse, canal))
                 delta = abs(etat - ancienne_pos) if ancienne_pos is not None else 2
 
+                canal_phys = self._traduire_canal_physique(adresse, canal)
+                etat_phys = self._traduire_etat_physique(adresse, etat)
+
                 if not self.mode_simulation:
                     m = self.manifolds[adresse]
-                    valve = m.GetValve(canal)
+                    valve = m.GetValve(canal_phys)
                     if valve:
-                        valve.CmdSetPos(etat)
+                        valve.CmdSetPos(etat_phys)
 
                 self.attendre_fin_mouvement("AV201", delta=delta)
                 self.dernieres_pos_av201[(adresse, canal)] = etat
                 self.etat_vanne_modifie.emit(adresse, canal, etat)
 
                 nom = self.ROLES_BANC.get(adresse, {}).get("nom", f"0x{adresse:02X}")
-                self.log_msg.emit(f"🚰 {nom} - Canal {canal} -> Pos {etat}")
+                self.log_msg.emit(
+                    f"🚰 {nom} - Canal {canal} -> Pos {etat} [HW: ch{canal_phys}, Pos {etat_phys}]"
+                )
 
             except Exception as e:
                 self.log_msg.emit(f"❌ Erreur commutation vanne {adresse:02X} ch{canal} : {e}")
@@ -213,9 +279,11 @@ class BackendLabSmith(QObject):
                     if d > delta_max:
                         delta_max = d
 
+                etat_phys = self._traduire_etat_physique(adresse, etat)
+
                 if not self.mode_simulation:
                     m = self.manifolds[adresse]
-                    m.CmdSetValves(etat, etat, etat, etat)
+                    m.CmdSetValves(etat_phys, etat_phys, etat_phys, etat_phys)
 
                 self.attendre_fin_mouvement("AV201", delta=delta_max)
 
@@ -224,7 +292,9 @@ class BackendLabSmith(QObject):
                     self.etat_vanne_modifie.emit(adresse, ch, etat)
 
                 nom = self.ROLES_BANC.get(adresse, {}).get("nom", f"0x{adresse:02X}")
-                self.log_msg.emit(f"⚡ {nom} (COMMANDE GLOBALE) -> Voies 1 à 4 sur Pos {etat}")
+                self.log_msg.emit(
+                    f"⚡ {nom} (COMMANDE GLOBALE) -> Voies 1 à 4 sur Pos {etat} [HW: Pos {etat_phys}]"
+                )
 
             except Exception as e:
                 self.log_msg.emit(f"❌ Erreur commande globale manifold 0x{adresse:02X} : {e}")

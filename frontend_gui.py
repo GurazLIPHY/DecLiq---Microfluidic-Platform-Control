@@ -3,7 +3,7 @@ frontend_gui.py - Interface principale de la plateforme DecLiq (LIPhy).
 - Tableau de bord opérationnel pour le banc microfluidique ANR DecLiq.
 - Pilotage vannes LabSmith (EIB200) et pousse-seringues KD Scientific Legato 110.
 - Synchronisation manuelle / automatique des seringues et débits.
-- Watchdog non-intrusif préservant l'affichage tactile de la pompe.
+- Watchdog non-intrusif avec reconnexion automatique EIB200 au retour USB.
 """
 import os
 import sys
@@ -37,7 +37,7 @@ from synoptic_widget import SynopticWidget
 from sequence_panel import SequencePanel
 from ui_components import DecLiqDoubleSpinBox, DecLiqComboBox
 from theme_manager import get_stylesheet
-from i18n import tr, set_langue
+from i18n import tr, set_langue, get_langue
 from syringe_database import get_tous_les_modeles, get_diametre, OPTION_PERSONNALISEE
 
 try:
@@ -78,6 +78,11 @@ class DecLiqFrontEnd(QMainWindow):
         self.labels_etat_av801 = {}
         self.widgets_pompes = {}
         self.widgets_cfg_seringues = {}
+
+        # Suivi de reconnexion automatique EIB200
+        self._dernier_port_eib_voulu = None
+        self._nb_essais_reco_eib = 0
+        self._dernier_essai_reco_eib = 0.0
 
         self.pompes_en_marche = set()
         self.pulse_phase_pompes = 0
@@ -281,6 +286,10 @@ class DecLiqFrontEnd(QMainWindow):
                 padding: 1px 4px;
             }}
         """)
+
+    def _texte_btn_reco_eib(self) -> str:
+        defaut = "🔄 Reconnecter" if get_langue() == "fr" else "🔄 Reconnect"
+        return tr("btn_reconnect_eib", default=defaut)
 
     # =========================================================================
     # BANDEAU POUSSE-SERINGUES (COMMANDE MANUELLE)
@@ -519,7 +528,7 @@ class DecLiqFrontEnd(QMainWindow):
         lay_com.setHorizontalSpacing(10)
 
         self.btn_rescan = QPushButton(tr("btn_scan_com"))
-        self.btn_rescan.clicked.connect(self.recharger_ports_com)
+        self.btn_rescan.clicked.connect(lambda: self.recharger_ports_com(reconnexion_auto=True))
         lay_com.addWidget(self.btn_rescan, 0, 0, 1, 2)
 
         # Vannes LabSmith (EIB200)
@@ -527,7 +536,15 @@ class DecLiqFrontEnd(QMainWindow):
         lay_com.addWidget(self.lbl_cfg_eib, 1, 0)
         self.cb_com_eib = DecLiqComboBox()
         self.cb_com_eib.currentIndexChanged.connect(lambda idx: self._appliquer_port_eib())
-        lay_com.addWidget(self.cb_com_eib, 1, 1)
+        self.btn_reco_eib = QPushButton(self._texte_btn_reco_eib())
+        self.btn_reco_eib.clicked.connect(self._forcer_reconnexion_eib)
+
+        lay_eib = QHBoxLayout()
+        lay_eib.setContentsMargins(0, 0, 0, 0)
+        lay_eib.setSpacing(8)
+        lay_eib.addWidget(self.cb_com_eib, 1)
+        lay_eib.addWidget(self.btn_reco_eib, 0)
+        lay_com.addLayout(lay_eib, 1, 1)
 
         # Seringue 1 [q1 Liquides]
         self.lbl_cfg_p1 = QLabel(f"<b>{tr('pump1_full_name')} :</b>")
@@ -614,7 +631,7 @@ class DecLiqFrontEnd(QMainWindow):
         lay_s_cfg.addWidget(self.btn_lire_pompes, 2, 0, 1, 3)
 
         lay.addWidget(self.grp_seringues_cfg)
-        self.recharger_ports_com()
+        self.recharger_ports_com(reconnexion_auto=False)
 
         # 4. Langue de l'interface
         self.grp_lang = QGroupBox(tr("grp_lang"))
@@ -698,7 +715,7 @@ class DecLiqFrontEnd(QMainWindow):
             self.backend_pumps.definir_seringue(pid, OPTION_PERSONNALISEE, diametre_libre=val)
             self.settings.setValue(f"syringe_diam_p{pid}", val)
 
-    def recharger_ports_com(self):
+    def recharger_ports_com(self, reconnexion_auto: bool = False):
         ports_detectes = scanner_ports_systeme()
 
         for cb, nom_defaut in [
@@ -707,30 +724,60 @@ class DecLiqFrontEnd(QMainWindow):
             (self.cb_com_p2, "[Désactivé / Aucun]")
         ]:
             cb.blockSignals(True)
-            anc_val = cb.currentText()
+            anc_val = cb.currentText().strip()
+            anc_port = anc_val.split()[0] if anc_val and not anc_val.startswith("[") else ""
+
             cb.clear()
             cb.addItem("[Désactivé / Aucun]")
             cb.addItem("[Virtuel / Simulation]")
             for p in ports_detectes:
                 cb.addItem(p)
 
-            idx = cb.findText(anc_val)
-            if idx >= 0:
-                cb.setCurrentIndex(idx)
-            else:
+            idx = -1
+            # 1. Pour l'EIB200, privilégier le dernier port COM souhaité s'il est revenu
+            if cb is self.cb_com_eib and self._dernier_port_eib_voulu:
+                idx = cb.findText(self._dernier_port_eib_voulu, Qt.MatchFlag.MatchStartsWith)
+
+            # 2. Sinon conserver le texte exact ou le préfixe COMx
+            if idx < 0 and anc_val:
+                idx = cb.findText(anc_val)
+            if idx < 0 and anc_port:
+                idx = cb.findText(anc_port, Qt.MatchFlag.MatchStartsWith)
+
+            # 3. Sinon retomber sur la valeur par défaut
+            if idx < 0:
                 idx_def = cb.findText(nom_defaut, Qt.MatchFlag.MatchStartsWith)
-                cb.setCurrentIndex(idx_def if idx_def >= 0 else 0)
+                idx = idx_def if idx_def >= 0 else 0
+
+            cb.setCurrentIndex(idx)
             cb.blockSignals(False)
 
         self.ajouter_log(f"🔍 Scan des ports : {len(ports_detectes)} port(s) identifié(s).")
 
+        # Si le scan est lancé par l'utilisateur alors que l'EIB200 est hors ligne, tenter la reconnexion
+        if reconnexion_auto and not self.backend.connected and not self.backend.mode_simulation:
+            choix_eib = self.cb_com_eib.currentText().strip()
+            if choix_eib and not choix_eib.startswith("["):
+                self._appliquer_port_eib()
+
+    def _forcer_reconnexion_eib(self):
+        """Force une réactualisation des ports COM suivie d'une reconnexion propre de l'EIB200."""
+        self.recharger_ports_com(reconnexion_auto=False)
+        self._appliquer_port_eib()
+
     def _appliquer_port_eib(self, *args):
         choix = self.cb_com_eib.currentText().strip()
         if not choix or "[Désactivé" in choix:
+            self._dernier_port_eib_voulu = None
+            self._nb_essais_reco_eib = 0
             self.backend.deconnecter()
             self._styliser_badge(self.badge_eib, "neutre", tr("badge_disabled"))
             self.lbl_detail_eib.setText("—")
         elif "[Virtuel" in choix or "Simulation" in choix:
+            self._dernier_port_eib_voulu = None
+            self._nb_essais_reco_eib = 0
+            if self.backend.eib is not None:
+                self.backend.deconnecter()
             self.backend.mode_simulation = True
             self.backend.connected = True
             self.backend.analyser_materiel()
@@ -738,6 +785,9 @@ class DecLiqFrontEnd(QMainWindow):
             self.ajouter_log("🧪 Vannes EIB200 configurées en Mode Virtuel (Simulation).")
         else:
             port_brut = choix.split()[0]
+            self._dernier_port_eib_voulu = port_brut
+            self._nb_essais_reco_eib = 0
+            self._dernier_essai_reco_eib = time.monotonic()
             self.backend.connecter(port_brut)
 
     def _appliquer_port_pompe(self, pid: int, *args):
@@ -768,13 +818,33 @@ class DecLiqFrontEnd(QMainWindow):
             ports_info = serial.tools.list_ports.comports()
             noms_ports_actifs = {p.device.upper().strip() for p in ports_info if p.device}
 
+            # 1. Détection de débranchement EIB200 -> libération immédiate du handle C++
             if self.backend.connected and not self.backend.mode_simulation:
                 port_eib_nom = f"COM{self.backend.com_index}".upper()
                 if port_eib_nom not in noms_ports_actifs:
-                    self.backend.connected = False
-                    self.backend.connexion_ok.emit(False)
-                    self.ajouter_log(f"⚠️ Câble débranché : Contrôleur EIB200 ({port_eib_nom}) déconnecté !")
+                    self.backend.gerer_debranchement_usb()
+                    self._nb_essais_reco_eib = 0
+                    self._dernier_essai_reco_eib = time.monotonic()
 
+            # 2. Détection de retour USB EIB200 -> reconnexion automatique
+            elif not self.backend.connected and not self.backend.mode_simulation and self._dernier_port_eib_voulu:
+                port_voulu = self._dernier_port_eib_voulu.upper().strip()
+                if port_voulu in noms_ports_actifs:
+                    maintenant = time.monotonic()
+                    if self._nb_essais_reco_eib < 5 and (maintenant - self._dernier_essai_reco_eib) >= 2.5:
+                        self._nb_essais_reco_eib += 1
+                        self._dernier_essai_reco_eib = maintenant
+                        self.ajouter_log(
+                            f"🔄 Port {port_voulu} détecté : tentative de reconnexion EIB200 ({self._nb_essais_reco_eib}/5)..."
+                        )
+                        if self.backend.connecter(port_voulu):
+                            self._nb_essais_reco_eib = 0
+                            self.recharger_ports_com(reconnexion_auto=False)
+                else:
+                    # Port toujours absent : réarmer le compteur pour le prochain branchement
+                    self._nb_essais_reco_eib = 0
+
+            # 3. Détection de débranchement pousse-seringues
             for pid in (1, 2):
                 p = self.backend_pumps.pompes.get(pid)
                 if p and p.connecte and not p.mode_virtuel and p.port:
@@ -955,6 +1025,8 @@ class DecLiqFrontEnd(QMainWindow):
 
         self.grp_com.setTitle(tr("grp_hardware_cfg"))
         self.btn_rescan.setText(tr("btn_scan_com"))
+        if hasattr(self, "btn_reco_eib"):
+            self.btn_reco_eib.setText(self._texte_btn_reco_eib())
         self.btn_id_p1.setText(f"{tr('btn_flash_screen')} S1")
         self.btn_id_p2.setText(f"{tr('btn_flash_screen')} S2")
         self.grp_seringues_cfg.setTitle(tr("grp_syringe_wp1"))
